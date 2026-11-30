@@ -8,11 +8,12 @@
 //   every dt (one node) it replans from the measured state, warm started from the last plan
 //   (algorithm 1, K = 1). in the window the solve runs on a second thread so the frame rate
 //   doesn't die, and the plane keeps flying the old plan until the new one is ready
-#include "craft.hpp"
 #include "control/autopilots/autopilot.hpp"
 #include "control/autopilots/lateral_autopilot.hpp"
 #include "control/autopilots/longitudinal_autopilot.hpp"
+#include "control/estimator.hpp"
 #include "control/scvx/scvx.hpp"
+#include "craft.hpp"
 #include "frames.hpp"
 #include "render/render.hpp"
 #include "scenes/scenes.hpp"
@@ -238,6 +239,7 @@ struct Mission {
     LateralDesignParams lat;
     LateralAutopilot lat_ap;
     LongitudinalAutopilot lon;
+    FixedWingEstimator est; // state est. from sensors
 
     // planner
     Course course;
@@ -288,6 +290,7 @@ struct Mission {
         body->trim = trim.controls;
         lon.set_trim(trim);
         lon.clock.Ts = body->sensors.params.Ts;
+        est.params.rho = world.atmosphere.rho;
 
         // same as the plane scene
         lat.da_max = 20.0 * DEG;
@@ -368,6 +371,15 @@ struct Mission {
         body->state = trim.state(Vector3d(p0.x(), p0.y(), -h_c)); // trim faces north
         body->controls = body->trim;
 
+        // new sensors and give them a step so the estimator can start
+        Sensors sens;
+        sens.params = body->sensors.params;
+        body->sensors = sens;
+        est.reset();
+        world.step(body->sensors.params.Ts);
+        t += body->sensors.params.Ts;
+        est.update(body->sensors.y);
+
         lat_ap.reset();
         lat_ap.clock.next = t;
         lon.reset();
@@ -389,7 +401,7 @@ struct Mission {
     }
 
     void replan(bool cold) {
-        const ControlState cs = true_control_state(body->state, body->air);
+        const ControlState &cs = est.xhat;
 
         if (cold || !have_plan) {
             // straight ahead along the current course, no turning
@@ -461,7 +473,7 @@ struct Mission {
             replan(false);
         }
 
-        const ControlState cs = true_control_state(body->state, body->air);
+        const ControlState &cs = est.xhat;
 
         // the lateral autopilot's loops, run here so the plan's turn rate can go straight into
         // the roll command as a feedforward, phi = atan(V r / g) (a coordinated turn)
@@ -484,9 +496,10 @@ struct Mission {
                 body->controls.dr = lat_ap.sideslip.update(cs.beta, Ts);
             }
         }
-        lon.step(t, h_c, Va, cs.h, cs.Va, cs.theta, cs.q, body->controls);
+        lon.step(t, h_c, Va, cs, body->controls);
 
         world.step(dt);
+        est.update(body->sensors.y);
         t += dt;
 
         // progress only moves forward

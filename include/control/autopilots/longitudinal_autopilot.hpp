@@ -1,4 +1,5 @@
 #pragma once
+#include "control/autopilots/autopilot.hpp"
 #include "control/blocks.hpp"
 #include "force_models/fixed_wing_model.hpp"
 #include "sensors.hpp" // DEG
@@ -15,8 +16,8 @@ namespace BSIM {
 //
 // assumes Cm_de < 0 (+de is nose down), which is true for both the zagi and the sport drone
 struct LongitudinalGains {
-    double k_h = 0.03;   // altitude error -> pitch [rad/m]
-    double ki_h = 0.005; // integral of altitude error -> pitch [rad/(m s)]
+    double k_h = 0.03;    // altitude error -> pitch [rad/m]
+    double ki_h = 0.005;  // integral of altitude error -> pitch [rad/(m s)]
     double k_theta = 1.5; // pitch error -> elevator
     double k_q = 0.15;    // pitch rate -> elevator (damping)
     double k_V = 0.1;     // airspeed error -> throttle [1/(m/s)]
@@ -40,10 +41,10 @@ struct LongitudinalAutopilot {
     void set_trim(const LongitudinalTrim &t);
 
     // if a sample is ready at t, updates de and dt in u
-    // h_c and Va_c are the commands, the rest is what the autopilot receives
-    // (either true state or estimate)
-    void step(double t, double h_c, double Va_c, double h, double Va, double theta, double q,
-              FixedWingControls &u);
+    // h_c and Va_c are the commands, x is what the autopilot receives
+    // (either true state or the estimate from the sensors)
+    // reads h, Va, theta and q
+    void step(double t, double h_c, double Va_c, const ControlState &x, FixedWingControls &u);
 
     void reset();
 };

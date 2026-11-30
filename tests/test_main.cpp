@@ -1,17 +1,21 @@
 #include "atmosphere.hpp"
-#include "craft.hpp"
 #include "body_system.hpp"
 #include "control/autopilots/autopilot.hpp"
+#include "control/autopilots/lateral_autopilot.hpp"
+#include "control/autopilots/longitudinal_autopilot.hpp"
 #include "control/blocks.hpp"
+#include "control/estimator.hpp"
 #include "control/scvx/scvx.hpp"
 #include "control/solvers/conic.hpp"
 #include "control/solvers/problem_builder.hpp"
+#include "craft.hpp"
 #include "dynamics.hpp"
 #include "force_models/fixed_wing_model.hpp"
-#include "frames.hpp"
 #include "force_models/tvc_model.hpp"
+#include "frames.hpp"
 #include "sensors.hpp"
 #include "tables.hpp"
+#include "trim.hpp"
 #include "world.hpp"
 #include <algorithm>
 #include <cmath>
@@ -946,6 +950,131 @@ static void test_autopilot_holds_between_samples() {
 // ---- lateral autopilot ----
 // todo: write tests for this
 
+// ---- state estimation (chapter 8) ----
+// central difference jacobian of any of the estimator models
+template <int NO, int NX, class F, class U>
+static Eigen::Matrix<double, NO, NX> fd_jacobian(F f, const BSIM::StateVector<NX> &x, const U &u) {
+    Eigen::Matrix<double, NO, NX> J;
+    const double eps = 1e-6;
+
+    for (int i = 0; i < NX; ++i) {
+        BSIM::StateVector<NX> xp = x, xm = x;
+        xp(i) += eps;
+        xm(i) -= eps;
+        J.col(i) = (f(xp, u) - f(xm, u)) / (2.0 * eps);
+    }
+    return J;
+}
+
+// the jacobians written in sections 8.6 and 8.7 against the finite differences
+static void test_estimator_jacobians() {
+    const BSIM::AttState xa(0.3, -0.15);
+    const BSIM::AttInputs ua{0.2, -0.1, 0.4, 17.0};
+    CHECK((BSIM::att_df_dx(xa, ua) - (fd_jacobian<2>(BSIM::att_f, xa, ua))).cwiseAbs().maxCoeff() <
+          1e-6);
+    CHECK((BSIM::att_dh_dx(xa, ua) - (fd_jacobian<3>(BSIM::att_h, xa, ua))).cwiseAbs().maxCoeff() <
+          1e-6);
+
+    BSIM::NavState xn;
+    xn << 10.0, -20.0, 16.0, 0.7, 2.0, -3.0, 0.5;
+    const BSIM::NavInputs un{18.0, 0.05, 0.3, 0.4, 0.1};
+    CHECK((BSIM::nav_df_dx(xn, un) - (fd_jacobian<7>(BSIM::nav_f, xn, un))).cwiseAbs().maxCoeff() <
+          1e-6);
+    CHECK((BSIM::nav_dh_gps(xn, un) - (fd_jacobian<6>(BSIM::nav_h_gps, xn, un)))
+              .cwiseAbs()
+              .maxCoeff() < 1e-6);
+}
+
+// sports drone flying both autopilots on the estimate alone (noisy sensors + wind + turb.)
+// just holds a course then turns, and starts w trim
+// the estimate should track the truth, and the truth should end up where it was told to go so
+static void test_autopilots_fly_on_estimate() {
+    BSIM::World world;
+    world.atmosphere.wind_i = Eigen::Vector3d(3.0, -2.0, 0.0);
+    auto plane = std::make_unique<BSIM::FixedWing>(BSIM::generate_sport_drone());
+    BSIM::FixedWing &b = *plane;
+    world.bodies.bodies.push_back(std::move(plane));
+
+    const double Va = 18.0, h_c = 50.0;
+    const BSIM::LongitudinalTrim trim = BSIM::trim_longitudinal(b, Va);
+    b.trim = trim.controls;
+    b.controls = b.trim;
+    b.state = trim.state(Eigen::Vector3d(0, 0, -h_c));
+    b.state.quat() = BSIM::euler_to_quat(0.0, trim.theta(), 3.0); // heading nearly south
+
+    const double Ts = b.sensors.params.Ts;
+    BSIM::LongitudinalAutopilot lon;
+    lon.clock.Ts = Ts;
+    lon.set_trim(trim);
+    BSIM::LateralDesignParams d;
+    d.da_max = 20.0 * BSIM::DEG;
+    d.e_phi_max = 80.0 * BSIM::DEG;
+    d.zeta_phi = 1.4;
+    d.ki_phi = 0.1;
+    d.W_chi = 12.0;
+    d.zeta_chi = 1.0;
+    d.Vg = Va;
+    d.phi_max = 30.0 * BSIM::DEG;
+    d.dr_max = 30.0 * BSIM::DEG;
+    d.e_beta_max = 10.0 * BSIM::DEG;
+    d.zeta_beta = 0.9;
+    BSIM::LateralAutopilot lat;
+    lat.clock.Ts = Ts;
+    lat.design(b.params, b.m, b.J, BSIM::RHO_DEFAULT, Va, d);
+
+    BSIM::FixedWingEstimator est;
+    est.params.rho = world.atmosphere.rho;
+
+    double chi_c = 3.0;
+    double max_phi_err = 0.0, max_theta_err = 0.0, max_chi_err = 0.0, max_Va_err = 0.0;
+    double max_pos_err = 0.0;
+
+    for (int i = 0; i < 9000; ++i) {
+        const double t = i * Ts;
+
+        if (t >= 30.0)
+            chi_c = BSIM::wrap_angle(3.0 + pi / 2);
+        if (est.ready()) {
+            lat.step(t, chi_c, est.xhat, b.controls);
+            lon.step(t, h_c, Va, est.xhat, b.controls);
+        }
+
+        world.step(Ts);
+        const BSIM::ControlState &e = est.update(b.sensors.y);
+
+        const BSIM::ControlState s = BSIM::true_control_state(b.state, b.air);
+        if (t > 15.0) { // after the filters have settled
+            max_phi_err = std::max(max_phi_err, std::abs(e.phi - s.phi));
+            max_theta_err = std::max(max_theta_err, std::abs(e.theta - s.theta));
+            max_chi_err = std::max(max_chi_err, std::abs(BSIM::wrap_angle(e.chi - s.chi)));
+            max_Va_err = std::max(max_Va_err, std::abs(e.Va - s.Va));
+            max_pos_err = std::max(max_pos_err, std::hypot(e.pn - s.pn, e.pe - s.pe));
+        }
+    }
+    const BSIM::ControlState s = BSIM::true_control_state(b.state, b.air);
+    const BSIM::ControlState &e = est.xhat;
+    std::printf("  estimator: max err phi %.2f theta %.2f chi %.2f deg, Va %.2f m/s, pos %.2f m\n"
+                "  end: chi %.1f (cmd %.1f) deg, h %.1f m (h_hat %.1f), wind_hat (%.2f, %.2f)\n",
+                max_phi_err / BSIM::DEG, max_theta_err / BSIM::DEG, max_chi_err / BSIM::DEG,
+                max_Va_err, max_pos_err, s.chi / BSIM::DEG, chi_c / BSIM::DEG, s.h, e.h, est.nav(4),
+                est.nav(5));
+
+    CHECK(est.ready());
+    CHECK(b.state.state.allFinite());
+    CHECK(max_phi_err < 5.0 * BSIM::DEG);
+    CHECK(max_theta_err < 5.0 * BSIM::DEG);
+    CHECK(max_chi_err < 10.0 * BSIM::DEG);
+    CHECK(max_Va_err < 1.5);
+    CHECK(max_pos_err < 15.0);
+    CHECK(std::abs(BSIM::wrap_angle(s.chi - chi_c)) < 5.0 * BSIM::DEG);
+    CHECK(std::abs(BSIM::wrap_angle(e.chi - s.chi)) < 3.0 * BSIM::DEG);
+    // the abs pressure sensor's 125 Pa calibration error is about 10 m of altitude
+    CHECK(std::abs(e.h - h_c) < 5.0);
+    CHECK(std::abs(s.h - h_c) < 15.0);
+    CHECK_NEAR(est.nav(4), 3.0, 1.0);
+    CHECK_NEAR(est.nav(5), -2.0, 1.0);
+}
+
 // ---- spacecraft ----
 // these i actually wrote myself
 // a system with just this spacecraft in it
@@ -1674,7 +1803,8 @@ static void test_rocket_tvc_moment_signs() {
 }
 
 // --- gimbal dynamics (the swinging nozzle in tvc_model.hpp, TVC notes section 09) ---
-// I_twd from the notes' linear check: N's transverse inertia about the pivot plus the transport term
+// I_twd from the notes' linear check: N's transverse inertia about the pivot plus the transport
+// term
 static double rocket_I_twd(const RocketParams &p, double x_cm) {
     const BSIM::RocketEngine &e = p.engine;
     return e.I_nt + e.m_n * e.l_n * e.l_n + e.m_n * e.l_n * (x_cm - e.x_G);
@@ -1807,7 +1937,8 @@ static void test_rocket_hinge_torque() {
     CHECK_NEAR(T.hinge.norm(), 0.0, 1e-9); // straight thrust, nothing turning
 
     u.gimbal_p = 2.0 * R_DEG;
-    const RocketVec xd = BSIM::rocket_derivatives(r.params, env, u, rocket_vacuum(), r.state, 0.0, &T);
+    const RocketVec xd =
+        BSIM::rocket_derivatives(r.params, env, u, rocket_vacuum(), r.state, 0.0, &T);
     const double q_dot = xd(BSIM::IDX::RATES + 1);
     const double I_twd = rocket_I_twd(r.params, T.mp.x_cm);
     CHECK(q_dot > 0.0);
@@ -1870,14 +2001,14 @@ static void test_tvc_forward_kinematics() {
     const BSIM::TvcParams p = tvc_example();
     const Eigen::Vector2d d(9 * R_DEG, 7 * R_DEG);
     double res = 1.0;
-    const Eigen::Vector2d back = BSIM::tvc_forward_kinematics(
-        p, BSIM::tvc_kinematics(p, d).l, Eigen::Vector2d::Zero(), 4, &res);
+    const Eigen::Vector2d back = BSIM::tvc_forward_kinematics(p, BSIM::tvc_kinematics(p, d).l,
+                                                              Eigen::Vector2d::Zero(), 4, &res);
     CHECK_NEAR((back - d).norm(), 0.0, 1e-10);
     CHECK_NEAR(res, 0.0, 1e-12);
 }
 
-// section 08 figure 11: an 8 deg step slews at the valves' flow limit, v0 / arm = 91 deg/s, and lands
-// on it. against 150 N m it slows to about 60 deg/s and settles short (load droop, 7.7 deg)
+// section 08 figure 11: an 8 deg step slews at the valves' flow limit, v0 / arm = 91 deg/s, and
+// lands on it. against 150 N m it slows to about 60 deg/s and settles short (load droop, 7.7 deg)
 static void test_tvc_step_slew_and_droop() {
     const BSIM::TvcParams p = tvc_example();
     auto slew = [](const std::vector<double> &dp, double dt) {
@@ -2062,7 +2193,8 @@ static void test_rocket_on_pad_engine_off_falls() {
 
     CHECK_VEC_NEAR(Eigen::Vector3d(xd.segment<3>(BSIM::IDX::VEL)),
                    Eigen::Vector3d(0.0, 0.0, BSIM::ISA_G0), 1e-12);
-    CHECK_VEC_NEAR(Eigen::Vector3d(xd.segment<3>(BSIM::IDX::RATES)), Eigen::Vector3d::Zero(), 1e-12);
+    CHECK_VEC_NEAR(Eigen::Vector3d(xd.segment<3>(BSIM::IDX::RATES)), Eigen::Vector3d::Zero(),
+                   1e-12);
     CHECK_NEAR(xd(BSIM::ROCKET_IDX::R_MASS), 0.0, 1e-12);
 
     const BSIM::Matrix3d R = BSIM::rotation(r.state.quat());
@@ -2159,6 +2291,8 @@ int main() {
     test_pid_anti_windup();
     test_true_control_state();
     test_autopilot_holds_between_samples();
+    test_estimator_jacobians();
+    test_autopilots_fly_on_estimate();
     // test_gravity_is_gradient_of_potential();
     // test_circular_orbit();
     // test_cubesat_full_orbit();

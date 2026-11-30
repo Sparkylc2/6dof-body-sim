@@ -111,16 +111,16 @@ void LateralAutopilot::design(const FixedWingParams &p, double m, const Vector4d
     }
 }
 
-void LateralAutopilot::step(double t, double chi_c, double phi, double chi, double beta, double p,
+void LateralAutopilot::step(double t, double chi_c, const ControlState &x,
                             FixedWingControls &u) {
     if (!clock.ready(t)) {
         return;
     }
     const double dt = clock.Ts;
-    phi_c = course.update(chi_c, chi, dt);
-    u.da = roll.update(phi_c, phi, p, dt);
+    phi_c = course.update(chi_c, x.chi, dt);
+    u.da = roll.update(phi_c, x.phi, x.p, dt);
     if (has_rudder) {
-        u.dr = sideslip.update(beta, dt);
+        u.dr = sideslip.update(x.beta, dt);
     }
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "body_state.hpp"
+#include "control/autopilots/autopilot.hpp"
 #include "control/blocks.hpp"
 #include "force_models/fixed_wing_model.hpp"
 
@@ -121,10 +122,10 @@ struct LateralAutopilot {
                 const LateralDesignParams &d);
 
     // if a sample is ready at t, updates da (and dr if there's a rudder) in u
-    // chi_c is the commanded course, the rest is what the autopilot receives
-    // (either true state or estimate)
-    void step(double t, double chi_c, double phi, double chi, double beta, double p,
-              FixedWingControls &u);
+    // chi_c is the commanded course, x is what the autopilot receives
+    // (either true state or the estimate from the sensors)
+    // reads phi, chi, beta and p
+    void step(double t, double chi_c, const ControlState &x, FixedWingControls &u);
 
     void reset();
 };

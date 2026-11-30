@@ -8,13 +8,14 @@ void LongitudinalAutopilot::set_trim(const LongitudinalTrim &t) {
     trim = t.controls;
 }
 
-void LongitudinalAutopilot::step(double t, double h_c, double Va_c, double h, double Va,
-                                 double theta, double q, FixedWingControls &u) {
+void LongitudinalAutopilot::step(double t, double h_c, double Va_c, const ControlState &x,
+                                 FixedWingControls &u) {
     if (!clock.ready(t)) {
         return;
     }
     const double dt = clock.Ts;
     const LongitudinalGains &g = gains;
+    const double h = x.h, Va = x.Va, theta = x.theta, q = x.q;
 
     // altitude -> pitch, the integrator is clamped so it can only add +-int_max of pitch
     const double e_h = h_c - h;

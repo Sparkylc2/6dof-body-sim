@@ -85,6 +85,7 @@ add_library(bsim_control STATIC
   src/control/autopilots/lateral_autopilot.cpp
   src/control/autopilots/attitude_control.cpp
   src/control/autopilots/longitudinal_autopilot.cpp
+  src/control/estimator.cpp
   src/control/solvers/conic.cpp
   src/control/solvers/problem_builder.cpp
 )

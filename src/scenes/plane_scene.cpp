@@ -1,9 +1,10 @@
 // src/scenes/plane_scene.cpp
-#include "control/autopilots/autopilot.hpp"
-#include "control/autopilots/lateral_autopilot.hpp"
-#include "craft.hpp"
 #include "body_state.hpp"
 #include "body_system.hpp"
+#include "control/autopilots/autopilot.hpp"
+#include "control/autopilots/lateral_autopilot.hpp"
+#include "control/estimator.hpp"
+#include "craft.hpp"
 #include "frames.hpp"
 #include "render/render.hpp"
 #include "scenes/keyboard.hpp"
@@ -43,9 +44,18 @@ void run_plane_scene() {
     }
     body.trim = trim.controls;
 
-    auto start = [&body, &trim]() {
+    // the autopilot flies on the sensor readings
+    BSIM::FixedWingEstimator est;
+    est.params.rho = world.atmosphere.rho;
+
+    auto start = [&body, &trim, &est]() {
         body.state = trim.state(Vector3d(0.0, 0.0, -20.0));
         body.controls = body.trim;
+
+        BSIM::Sensors sens;
+        sens.params = body.sensors.params;
+        body.sensors = sens;
+        est.reset();
     };
 
     start();
@@ -89,7 +99,7 @@ void run_plane_scene() {
         if (IsKeyPressed(KEY_P)) {
             ap_on = !ap_on;
             if (ap_on) {
-                chi_c = BSIM::true_control_state(body.state, body.air).chi;
+                chi_c = est.xhat.chi;
                 lat_ap.reset();
                 lat_ap.clock.next = t_sim;
                 ap_u = body.controls;
@@ -113,16 +123,15 @@ void run_plane_scene() {
         // ignore rendering until its caught up (if the sim falls behind the timestep)
         t_behind += std::min(dt, 0.25);
         while (t_behind >= dt_sim) {
-            if (ap_on) {
-                // flies off the true state for now
-                const BSIM::ControlState s = BSIM::true_control_state(body.state, body.air);
-                lat_ap.step(t_sim, chi_c, s.phi, s.chi, s.beta, s.p, ap_u);
+            if (ap_on && est.ready()) {
+                lat_ap.step(t_sim, chi_c, est.xhat, ap_u);
                 body.controls.da = ap_u.da;
                 if (lat_ap.has_rudder) {
                     body.controls.dr = ap_u.dr;
                 }
             }
             world.step(dt_sim);
+            est.update(body.sensors.y); // the sensors get sampled by world step
             t_sim += dt_sim;
             t_behind -= dt_sim;
         }
@@ -155,6 +164,16 @@ void run_plane_scene() {
         DrawModel(model_fin, {0, 0, 0}, 1.0f, DARKGRAY);
         BSIM::rendering::end_3d();
         BSIM::rendering::draw_sensor_hud(body);
+        {
+            const BSIM::ControlState s = BSIM::true_control_state(body.state, body.air);
+            const BSIM::ControlState &e = est.xhat;
+            DrawText(
+                TextFormat("estimate       phi %6.1f (%6.1f)   theta %5.1f (%5.1f)   chi %6.1f "
+                           "(%6.1f) deg   h %5.1f (%5.1f) m   Va %4.1f (%4.1f) m/s",
+                           e.phi / DEG, s.phi / DEG, e.theta / DEG, s.theta / DEG, e.chi / DEG,
+                           s.chi / DEG, e.h, s.h, e.Va, s.Va),
+                10, GetScreenHeight() - 55, 16, DARKGRAY);
+        }
         if (ap_on) {
             DrawText(TextFormat("lateral ap ON  chi_c %6.1f deg     phi_c %6.1f deg     [p]"
                                 "[<- or ->] for course",
